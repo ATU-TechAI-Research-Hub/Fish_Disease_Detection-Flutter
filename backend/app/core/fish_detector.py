@@ -19,8 +19,10 @@ from __future__ import annotations
 
 import io
 import logging
+import os
 import threading
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Optional
 
 import numpy as np
@@ -46,6 +48,35 @@ _INPUT_SIZE = 224
 _model = None
 _load_failed = False
 _lock = threading.Lock()
+
+
+def _torch_gate(image_bytes: bytes, threshold: float, path: Path) -> FishDetection:
+    """Use a cached ImageNet model on Windows hosts without working TensorFlow DLLs."""
+    global _model, _load_failed
+    try:
+        import torch
+        from torchvision.models import MobileNet_V3_Large_Weights, mobilenet_v3_large
+
+        weights = MobileNet_V3_Large_Weights.IMAGENET1K_V2
+        with _lock:
+            if _load_failed:
+                return FishDetection(True, 0, "n/a", 0, available=False)
+            if _model is None:
+                model = mobilenet_v3_large(weights=None)
+                model.load_state_dict(torch.load(path, map_location="cpu", weights_only=True))
+                _model = model.eval()
+        with Image.open(io.BytesIO(image_bytes)) as image, torch.inference_mode():
+            tensor = weights.transforms()(ImageOps.exif_transpose(image).convert("RGB"))
+            probs = _model(tensor.unsqueeze(0)).softmax(1)[0]
+        top = int(probs.argmax())
+        score = float(probs[list(FISH_CLASS_INDICES)].sum())
+        return FishDetection(top in FISH_CLASS_INDICES or score >= threshold, score,
+                             weights.meta["categories"][top], float(probs[top]))
+    except Exception as exc:
+        if _model is None:
+            _load_failed = True
+        logger.warning("Local PyTorch fish gate unavailable: %s", exc)
+        return FishDetection(True, 0, "n/a", 0, available=False)
 
 
 @dataclass(frozen=True)
@@ -82,6 +113,8 @@ def _get_model():
 
 def warmup() -> bool:
     """Eagerly load the gate model at startup. Returns True if loaded."""
+    if os.getenv("AQUASCAN_FISH_GATE_TORCH_WEIGHTS"):
+        return False
     return _get_model() is not None
 
 
@@ -105,6 +138,9 @@ def detect_fish(
     Fails open (``is_fish=True, available=False``) when the gate model or the
     image cannot be processed, so a gate failure never blocks a real scan.
     """
+    torch_path = os.getenv("AQUASCAN_FISH_GATE_TORCH_WEIGHTS")
+    if torch_path:
+        return _torch_gate(image_bytes, threshold, Path(torch_path))
     model = _get_model()
     if model is None:
         return FishDetection(True, 0.0, "n/a", 0.0, available=False)

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import List, Optional
+from typing import List, Literal, Optional
 
 from pydantic import BaseModel, Field
 
@@ -27,15 +27,37 @@ class ShrimpDetection(BaseModel):
 
 class ShrimpImages(BaseModel):
     original_url: str
-    water_mask_url: str
-    water_gated_url: str
+    water_mask_url: Optional[str] = None
+    water_gated_url: Optional[str] = None
     annotated_url: str
+
+
+class GateReport(BaseModel):
+    mode: Literal["full", "hard", "soft", "adaptive"]
+    route: Literal["full", "hard", "soft", "fallback", "abstain"]
+    reason: str
+    agreement: Optional[float] = None
+    confidence: Optional[float] = None
+    coverage: Optional[float] = None
+    components: Optional[int] = None
+    hole_fraction: Optional[float] = None
+    circularity: Optional[float] = None
+    bowl_iou: Optional[float] = None
+    outside_fraction: Optional[float] = None
+    raw_candidates: Optional[int] = None
+    excluded_outside: int = 0
+    bowl_found: bool = False
+    lighting_adjusted: bool = False
 
 
 class ShrimpAnalysisResponse(BaseModel):
     success: bool = True
     analysis_id: str
-    total_shrimp: int = Field(..., ge=0)
+    total_shrimp: Optional[int] = Field(..., ge=0)
+    gate: GateReport
+    confidence_threshold: float
+    image_width: int
+    image_height: int
     average_length_px: Optional[float] = Field(default=None, ge=0.0)
     minimum_length_px: Optional[float] = Field(default=None, ge=0.0)
     maximum_length_px: Optional[float] = Field(default=None, ge=0.0)
@@ -63,6 +85,8 @@ class ComponentStatus(BaseModel):
 
 class ShrimpModelStatus(BaseModel):
     ready: bool
+    gate_mode: str
+    confidence_threshold: float
     sam3: ComponentStatus
     yolo11: ComponentStatus
     prompt: str

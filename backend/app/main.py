@@ -19,6 +19,7 @@ import logging
 import os
 import re
 import sys
+import threading
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -132,7 +133,9 @@ async def lifespan(_app: FastAPI):
         "Inference ready=%s backend=%s device=%s (path=%s)",
         status.ready, status.backend, status.device, status.model_path,
     )
-    initialize_shrimp_runtime(PROJECT_ROOT)
+    shrimp = initialize_shrimp_runtime(PROJECT_ROOT)
+    if os.environ.get("AQUASCAN_SHRIMP_PRELOAD") == "1":
+        threading.Thread(target=shrimp.yolo.warmup, name="shrimp-warmup", daemon=True).start()
     yield
     shutdown_shrimp_runtime()
     logger.info("Shutting down AquaScan.")

@@ -45,11 +45,13 @@ def decode_image(image_bytes: bytes) -> DecodedImage:
                     "Unsupported image format. Use JPEG, PNG, WebP, GIF, or BMP."
                 )
             opened.seek(0)
+            if opened.width * opened.height > 50_000_000:
+                raise InvalidShrimpImageError("Use an image of 50 megapixels or less.")
             oriented = ImageOps.exif_transpose(opened)
             rgb = np.asarray(oriented.convert("RGB"), dtype=np.uint8).copy()
     except InvalidShrimpImageError:
         raise
-    except (UnidentifiedImageError, OSError, ValueError) as exc:
+    except (UnidentifiedImageError, Image.DecompressionBombError, OSError, ValueError) as exc:
         raise InvalidShrimpImageError(
             "The uploaded file is not a readable image or is corrupted."
         ) from exc
@@ -84,12 +86,12 @@ def combine_binary_masks(
 def apply_water_gate(rgb: np.ndarray, water_mask: np.ndarray) -> np.ndarray:
     if water_mask.shape != rgb.shape[:2]:
         raise ValueError("Water mask dimensions do not match the source image.")
-    return np.where(water_mask[..., None].astype(bool), rgb, 0).astype(np.uint8)
+    return cv2.copyTo(rgb, water_mask.astype(np.uint8))
 
 
 def blur_variance(rgb: np.ndarray) -> float:
     gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
-    return float(cv2.Laplacian(gray, cv2.CV_64F).var())
+    return float(cv2.Laplacian(gray, cv2.CV_32F).var())
 
 
 def encode_png(rgb_or_gray: np.ndarray) -> bytes:
@@ -121,30 +123,34 @@ def annotate_instances(
     original_rgb: np.ndarray,
     instances: Iterable[object],
 ) -> np.ndarray:
-    """Overlay unique mask colors, contours, IDs, confidence, and major axes."""
+    """Paint cropped masks in native coordinates without hiding dense clusters."""
     annotated = original_rgb.copy()
-    overlay = original_rgb.copy()
     items = list(instances)
-
-    for instance in items:
-        color = _instance_color(int(instance.id))
-        mask = np.asarray(instance.mask).astype(bool)
-        overlay[mask] = color
-    annotated = cv2.addWeighted(overlay, 0.42, annotated, 0.58, 0)
-
+    dense = len(items) > 20
     for instance in items:
         instance_id = int(instance.id)
         color_rgb = _instance_color(instance_id)
-        mask_u8 = np.asarray(instance.mask).astype(np.uint8) * 255
+        x, y = instance.origin
+        mask_u8 = instance.mask.astype(np.uint8)
+        h, w = mask_u8.shape
+        roi = annotated[y:y+h, x:x+w]
+        tint = np.full_like(roi, color_rgb)
+        cv2.copyTo(cv2.addWeighted(roi, 0.58, tint, 0.42, 0), mask_u8, roi)
         contours, _ = cv2.findContours(
-            mask_u8, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
+            mask_u8, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE, offset=(x, y)
         )
-        cv2.drawContours(annotated, contours, -1, color_rgb, 2)
+        cv2.drawContours(annotated, contours, -1, color_rgb, 1 if dense else 2)
+        if dense:
+            # Full labels are wider than the animals in crowded 640 px frames.
+            if min(annotated.shape[:2]) >= 1500:
+                cv2.putText(annotated, str(instance_id), (x, max(14, y)),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.55, (20, 30, 35), 2, cv2.LINE_AA)
+            continue
 
         if instance.ellipse is not None:
             center, axes, angle = instance.ellipse
             ellipse_for_cv = (
-                (float(center[0]), float(center[1])),
+                (float(center[0]) + x, float(center[1]) + y),
                 (float(axes[0]), float(axes[1])),
                 float(angle),
             )

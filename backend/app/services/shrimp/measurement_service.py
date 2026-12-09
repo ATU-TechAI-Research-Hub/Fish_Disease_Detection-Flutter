@@ -59,6 +59,6 @@ def calibration_scale(
         raise ValueError(
             "Calibration requires both reference_length_mm and reference_length_px."
         )
-    if reference_length_mm <= 0 or reference_length_px <= 0:
+    if not all(np.isfinite(v) and v > 0 for v in (reference_length_mm, reference_length_px)):
         raise ValueError("Calibration measurements must be greater than zero.")
     return float(reference_length_mm / reference_length_px)

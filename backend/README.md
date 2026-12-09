@@ -3,7 +3,7 @@
 This is the inference / training backend for AquaScan, implementing the custom
 CNN architecture from Tamut et al., *Aquac. J.* 2025, 5(1), 6 (doi: 10.3390/aquacj5010006).
 
-It also exposes an independent shrimp-analysis pipeline: SAM 3 isolates water,
+It also exposes an independent shrimp-analysis pipeline: SAM 3 optionally isolates water,
 a fine-tuned single-class YOLO11x-seg checkpoint returns individual shrimp
 masks, and OpenCV ellipse fitting estimates pixel lengths. See
 [SHRIMP_ANALYSIS.md](SHRIMP_ANALYSIS.md) for model access, checkpoint training,

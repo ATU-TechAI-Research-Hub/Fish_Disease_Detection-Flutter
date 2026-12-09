@@ -5,15 +5,15 @@ capabilities: freshwater fish disease classification and water-gated shrimp
 instance segmentation/counting. Fish diagnosis implements the CNN from
 [Tamut et al., *Aquaculture Journal* 2025, 5(1), 6](https://doi.org/10.3390/aquacj5010006).
 
-Shrimp Counting & Analysis follows the included INFT 6903 methodology:
-text-prompted SAM 3 water isolation, fine-tuned YOLO11x-seg masks, and OpenCV
-ellipse major-axis length proxies. Model setup and training are documented in
-[backend/SHRIMP_ANALYSIS.md](backend/SHRIMP_ANALYSIS.md).
+Shrimp Counting & Analysis uses local YOLO11 segmentation and measures the major
+axis of each usable mask in the original image. Adaptive mode can use SAM 3 or
+flag full-image estimates for review. See [setup and research limits](backend/SHRIMP_ANALYSIS.md).
 
-Fish inference runs fully locally against Keras/ONNX. Shrimp inference is also
-local after the gated SAM 3 checkpoint and a trained shrimp `best.pt` have been
-installed; the first SAM 3 download requires Hugging Face access. No hosted
-inference API is used.
+**Windows and a USB-connected Android phone** — With the backend environment
+and trained weights installed, run `run_phone.bat -Install` once from this folder.
+Run `run_phone.bat` after reconnecting the cable. It starts or reuses a local
+server at `http://127.0.0.1:8012` and forwards the phone's port 8000.
+Use `run_phone.bat -Stop` to stop this server.
 
 ---
 
@@ -55,7 +55,7 @@ prediction is too uncertain (low max-confidence or high entropy).
 - Camera & gallery upload (Android / iOS) and gallery upload on desktop / web
 - Dedicated Shrimp Counting & Analysis flow with:
   - SAM 3 `water` mask inspection
-  - hard-gated YOLO11 instance segmentation
+  - adaptive hard, soft or flagged full-image YOLO11 segmentation
   - mask-based counts and per-instance confidence
   - original-coordinate pixel length estimates
   - original, water-mask, gated, annotated, and individual-mask views
@@ -215,9 +215,9 @@ flutter pub get
 flutter run                # or: flutter run -d windows / chrome / macos
 ```
 
-For physical Android/iOS devices, set `lanIp` in
-`lib/services/api_prediction_service.dart` to your computer's LAN IP
-(`ipconfig` on Windows, `ipconfig getifaddr en0` on macOS).
+The default app URL is `http://127.0.0.1:8000`. To use a LAN server, pass
+`--dart-define=AQUASCAN_BACKEND_URL=http://<PC-IP>:8000` to Flutter. An Android
+emulator can use `http://10.0.2.2:8000` with the same flag.
 
 For a USB-connected Android device, the backend URL can be supplied without
 editing source:
@@ -325,13 +325,9 @@ The Flutter UI itself includes:
 
 The app does not require online services to operate. If a network is present:
 
-- The Flutter app reaches the backend over HTTP on either `127.0.0.1`,
-  `10.0.2.2` (Android emulator), or the configured `lanIp`.
-- The backend itself only performs local file I/O — no telemetry is sent.
-
-If hosting the backend remotely is desired, expose port `8000` behind a reverse
-proxy (e.g. Nginx) and update `lanIp` in
-`lib/services/api_prediction_service.dart` to the public URL.
+- USB mode uses the ADB reverse tunnel. LAN mode uses the explicit build URL.
+- Only use a trusted network for unencrypted HTTP. Keep the server on loopback
+  when using a USB cable. Optional model downloads require network access.
 
 ---
 
@@ -345,7 +341,7 @@ proxy (e.g. Nginx) and update `lanIp` in
 | `GET` | `/diseases` | List of disease metadata records |
 | `POST` | `/predict` | Multipart upload `file` → `PredictionResponse` |
 | `GET` | `/api/shrimp/status` | Shrimp model configuration and readiness |
-| `POST` | `/api/shrimp/analyze` | SAM 3 + YOLO11 shrimp analysis |
+| `POST` | `/api/shrimp/analyze` | Local YOLO11 shrimp analysis with optional SAM 3 |
 | `GET` | `/assistant/health` | Local assistant/index status |
 | `GET` | `/assistant/models` | Available local GGUF models |
 | `GET` / `DELETE` | `/assistant/history/{session_id}` | Persistent chat history |
@@ -462,8 +458,8 @@ No `.h5` or `.onnx` model could be loaded. Either drop a trained `model.h5`
 into `model/` or run `python -m train.train` to create one.
 
 **Flutter app shows "Offline mode".**
-Backend is not running or not reachable. Start it with `run_backend.bat` or
-adjust `lanIp` in `lib/services/api_prediction_service.dart`.
+Reconnect USB, allow debugging, and run `run_phone.bat`. For a LAN build, verify
+that the server is reachable at the configured `AQUASCAN_BACKEND_URL`.
 
 **400 Bad Request on `/predict`.**
 The image is empty, larger than 15 MB, or is in an unsupported format. JPEG,

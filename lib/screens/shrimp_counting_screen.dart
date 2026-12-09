@@ -31,8 +31,9 @@ class _ShrimpCountingScreenState extends State<ShrimpCountingScreen> {
   String? _error;
   String? _errorCode;
   bool _analyzing = false;
-  int _progressStage = 0;
-  Timer? _progressTimer;
+  int _visibleDetections = 10;
+  String? _connectionError;
+  final _resultsKey = GlobalKey();
   _ResultImageView _imageView = _ResultImageView.annotated;
 
   @override
@@ -43,7 +44,6 @@ class _ShrimpCountingScreenState extends State<ShrimpCountingScreen> {
 
   @override
   void dispose() {
-    _progressTimer?.cancel();
     _referenceMm.dispose();
     _referencePx.dispose();
     super.dispose();
@@ -52,26 +52,36 @@ class _ShrimpCountingScreenState extends State<ShrimpCountingScreen> {
   Future<void> _loadServiceStatus() async {
     try {
       final status = await _api.status();
-      if (mounted) setState(() => _serviceStatus = status);
-    } on ShrimpApiException {
-      // General backend connectivity is already surfaced by AquaScan's
-      // persistent status banner and by the analysis request itself.
+      if (mounted) {
+        setState(() {
+          _serviceStatus = status;
+          _connectionError = null;
+        });
+      }
+    } on ShrimpApiException catch (error) {
+      if (mounted) {
+        setState(() {
+          _serviceStatus = null;
+          _connectionError = error.message;
+        });
+      }
     }
   }
 
   Future<void> _pickImage({required bool camera}) async {
-    final Future<String?> Function(BuildContext) picker =
-        camera ? ScanFlow.captureImage : ScanFlow.selectGalleryImage;
-    final path = await picker(context);
+    final picker = camera ? ScanFlow.captureImage : ScanFlow.selectGalleryImage;
+    final path = await picker(context, keepOriginal: true);
     if (!mounted || path == null) return;
     setState(() {
       _imagePath = path;
+      _referenceMm.clear();
+      _referencePx.clear();
       _quality = null;
       _result = null;
       _error = null;
       _errorCode = null;
     });
-    final quality = await checkImageQuality(path);
+    final quality = await checkImageQuality(path, shrimp: true);
     if (mounted && _imagePath == path) {
       setState(() => _quality = quality);
     }
@@ -114,8 +124,8 @@ class _ShrimpCountingScreenState extends State<ShrimpCountingScreen> {
     final mm = _optionalNumber(_referenceMm);
     final px = _optionalNumber(_referencePx);
     if ((mmText.isEmpty != pxText.isEmpty) ||
-        (mmText.isNotEmpty && (mm == null || mm <= 0)) ||
-        (pxText.isNotEmpty && (px == null || px <= 0))) {
+        (mmText.isNotEmpty && (mm == null || !mm.isFinite || mm <= 0)) ||
+        (pxText.isNotEmpty && (px == null || !px.isFinite || px <= 0))) {
       setState(() {
         _error =
             'Calibration needs both a positive reference length in millimeters '
@@ -127,16 +137,9 @@ class _ShrimpCountingScreenState extends State<ShrimpCountingScreen> {
 
     setState(() {
       _analyzing = true;
-      _progressStage = 0;
       _result = null;
       _error = null;
       _errorCode = null;
-    });
-    _progressTimer?.cancel();
-    _progressTimer = Timer.periodic(const Duration(seconds: 3), (_) {
-      if (mounted && _progressStage < 4) {
-        setState(() => _progressStage++);
-      }
     });
 
     try {
@@ -148,7 +151,16 @@ class _ShrimpCountingScreenState extends State<ShrimpCountingScreen> {
       if (mounted) {
         setState(() {
           _result = result;
+          _connectionError = null;
+          _visibleDetections = 10;
           _imageView = _ResultImageView.annotated;
+        });
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          final results = _resultsKey.currentContext;
+          if (results != null) {
+            Scrollable.ensureVisible(results,
+                duration: const Duration(milliseconds: 350));
+          }
         });
       }
     } on ShrimpApiException catch (error) {
@@ -166,7 +178,6 @@ class _ShrimpCountingScreenState extends State<ShrimpCountingScreen> {
         });
       }
     } finally {
-      _progressTimer?.cancel();
       if (mounted) setState(() => _analyzing = false);
     }
   }
@@ -174,7 +185,16 @@ class _ShrimpCountingScreenState extends State<ShrimpCountingScreen> {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(title: const Text('Shrimp Counting & Analysis')),
+      appBar: AppBar(
+        title: const Text('Shrimp Counting & Analysis'),
+        actions: [
+          IconButton(
+            tooltip: 'Check connection',
+            onPressed: _analyzing ? null : _loadServiceStatus,
+            icon: const Icon(Icons.refresh_rounded),
+          ),
+        ],
+      ),
       body: CustomScrollView(
         slivers: [
           SliverPadding(
@@ -182,13 +202,15 @@ class _ShrimpCountingScreenState extends State<ShrimpCountingScreen> {
             sliver: SliverList(
               delegate: SliverChildListDelegate([
                 _buildProtocolCard(context),
-                if (_serviceStatus case final status? when !status.ready) ...[
+                if (_connectionError != null ||
+                    _serviceStatus?.message != null) ...[
                   const SizedBox(height: 12),
                   _InlineNotice(
-                    icon: Icons.memory_rounded,
-                    color: AppColors.coral,
-                    text: status.message ??
-                        'Shrimp model setup is required before analysis.',
+                    icon: Icons.info_outline_rounded,
+                    color: _serviceStatus?.ready == true
+                        ? AppColors.seaBlue
+                        : AppColors.coral,
+                    text: _connectionError ?? _serviceStatus!.message!,
                   ),
                 ],
                 const SizedBox(height: 24),
@@ -224,7 +246,7 @@ class _ShrimpCountingScreenState extends State<ShrimpCountingScreen> {
                 ],
                 if (_analyzing) ...[
                   const SizedBox(height: 18),
-                  _AnalysisProgress(stage: _progressStage),
+                  const _AnalysisProgress(),
                 ],
                 if (_error != null) ...[
                   const SizedBox(height: 18),
@@ -309,6 +331,7 @@ class _ShrimpCountingScreenState extends State<ShrimpCountingScreen> {
                   maxScale: 4,
                   child: Image.file(
                     File(_imagePath!),
+                    cacheWidth: 1080,
                     width: double.infinity,
                     fit: BoxFit.contain,
                     errorBuilder: (_, __, ___) => const Center(
@@ -332,7 +355,7 @@ class _ShrimpCountingScreenState extends State<ShrimpCountingScreen> {
               Expanded(
                 child: OutlinedButton.icon(
                   key: const Key('shrimp_camera_action'),
-                  onPressed: ScanFlow.cameraSupported
+                  onPressed: !_analyzing && ScanFlow.cameraSupported
                       ? () => _pickImage(camera: true)
                       : null,
                   icon: const Icon(Icons.camera_alt_rounded),
@@ -343,7 +366,8 @@ class _ShrimpCountingScreenState extends State<ShrimpCountingScreen> {
               Expanded(
                 child: OutlinedButton.icon(
                   key: const Key('shrimp_gallery_action'),
-                  onPressed: () => _pickImage(camera: false),
+                  onPressed:
+                      _analyzing ? null : () => _pickImage(camera: false),
                   icon: const Icon(Icons.photo_library_rounded),
                   label: const Text('Upload Image'),
                 ),
@@ -369,7 +393,7 @@ class _ShrimpCountingScreenState extends State<ShrimpCountingScreen> {
         leading: const Icon(Icons.straighten_rounded, color: AppColors.purple),
         title: const Text('Optional physical calibration'),
         subtitle: const Text(
-          'Only enter values when a measured fiducial is visible.',
+          'Use the reference length in the original photo, before zooming.',
         ),
         childrenPadding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
         children: [
@@ -378,6 +402,7 @@ class _ShrimpCountingScreenState extends State<ShrimpCountingScreen> {
               Expanded(
                 child: TextField(
                   controller: _referenceMm,
+                  enabled: !_analyzing,
                   keyboardType:
                       const TextInputType.numberWithOptions(decimal: true),
                   decoration: const InputDecoration(
@@ -389,6 +414,7 @@ class _ShrimpCountingScreenState extends State<ShrimpCountingScreen> {
               Expanded(
                 child: TextField(
                   controller: _referencePx,
+                  enabled: !_analyzing,
                   keyboardType:
                       const TextInputType.numberWithOptions(decimal: true),
                   decoration: const InputDecoration(
@@ -418,15 +444,34 @@ class _ShrimpCountingScreenState extends State<ShrimpCountingScreen> {
   }
 
   Widget _buildResults(BuildContext context, ShrimpAnalysisModel result) {
+    final route = switch (result.route) {
+      'hard' => 'Water mask applied',
+      'soft' => 'Background dimmed',
+      'fallback' => 'Full photo · review needed',
+      'abstain' => 'Manual count needed',
+      'full' => 'Full photo',
+      _ => 'Analysis results',
+    };
+    final details = [
+      if (result.imageWidth != null)
+        '${result.imageWidth} × ${result.imageHeight} px',
+      if (result.agreement case final value?)
+        'Mask agreement ${(value * 100).toStringAsFixed(1)}%',
+      if (result.confidenceThreshold case final value?)
+        'Threshold ${value.toStringAsFixed(3)}',
+    ];
     return Column(
+      key: _resultsKey,
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        const SectionHeader(
-          title: 'Analysis results',
-          subtitle: 'Review masks before relying on the count or measurements.',
+        SectionHeader(
+          title: route,
+          subtitle: details.isEmpty
+              ? 'Review the detected masks.'
+              : details.join(' • '),
         ),
         const SizedBox(height: 14),
-        _buildMetrics(context, result),
+        if (result.totalShrimp != null) _buildMetrics(context, result),
         if (result.warnings.isNotEmpty) ...[
           const SizedBox(height: 14),
           ...result.warnings.map(
@@ -446,24 +491,23 @@ class _ShrimpCountingScreenState extends State<ShrimpCountingScreen> {
         const SizedBox(height: 10),
         _buildImageInspector(context, result),
         const SizedBox(height: 24),
-        const SectionHeader(
-          title: 'Individual measurements',
-          subtitle: 'Major-axis ellipse estimates in original-image pixels.',
-        ),
+        if (result.totalShrimp != null)
+          const SectionHeader(
+            title: 'Individual measurements',
+            subtitle: 'Major-axis ellipse estimates in original-image pixels.',
+          ),
         const SizedBox(height: 10),
-        if (result.detections.isEmpty)
-          _InlineNotice(
-            icon: Icons.search_off_rounded,
-            color: AppColors.coral,
-            text: 'No shrimp were detected. Please check the image quality, '
-                'ensure the shrimp are visible inside the water, and try again.',
-          )
-        else
-          ...result.detections.map(
-            (detection) => Padding(
-              padding: const EdgeInsets.only(bottom: 10),
-              child: _DetectionCard(detection: detection),
+        ...result.detections.take(_visibleDetections).map(
+              (detection) => Padding(
+                padding: const EdgeInsets.only(bottom: 10),
+                child: _DetectionCard(detection: detection),
+              ),
             ),
+        if (_visibleDetections < result.detections.length)
+          TextButton(
+            onPressed: () => setState(() => _visibleDetections += 10),
+            child: Text(
+                'Show more ($_visibleDetections of ${result.detections.length})'),
           ),
         const SizedBox(height: 14),
         _InlineNotice(
@@ -493,7 +537,7 @@ class _ShrimpCountingScreenState extends State<ShrimpCountingScreen> {
         ? '—'
         : '${(result.averageConfidence! * 100).toStringAsFixed(1)}%';
     final metrics = [
-      ('Total shrimp', '${result.totalShrimp}', Icons.set_meal_rounded),
+      ('Estimated count', '${result.totalShrimp}', Icons.set_meal_rounded),
       ('Average length', px(result.averageLengthPx), Icons.straighten_rounded),
       ('Minimum length', px(result.minimumLengthPx), Icons.south_east_rounded),
       ('Maximum length', px(result.maximumLengthPx), Icons.north_east_rounded),
@@ -534,11 +578,10 @@ class _ShrimpCountingScreenState extends State<ShrimpCountingScreen> {
     final options = <_ResultImageView, (String, String)>{
       _ResultImageView.annotated: ('Annotated', result.images.annotatedUrl),
       _ResultImageView.original: ('Original', result.images.originalUrl),
-      _ResultImageView.waterMask: ('Water mask', result.images.waterMaskUrl),
-      _ResultImageView.waterGated: (
-        'Water-gated',
-        result.images.waterGatedUrl,
-      ),
+      if (result.images.waterMaskUrl case final url?)
+        _ResultImageView.waterMask: ('Water mask', url),
+      if (result.images.waterGatedUrl case final url?)
+        _ResultImageView.waterGated: ('Water-gated', url),
     };
     final selected = options[_imageView]!;
     return Container(
@@ -598,17 +641,7 @@ class _ShrimpCountingScreenState extends State<ShrimpCountingScreen> {
 }
 
 class _AnalysisProgress extends StatelessWidget {
-  const _AnalysisProgress({required this.stage});
-
-  final int stage;
-
-  static const stages = [
-    'Processing image',
-    'Isolating water using SAM 3',
-    'Detecting shrimp using YOLO11',
-    'Calculating shrimp measurements',
-    'Preparing results',
-  ];
+  const _AnalysisProgress();
 
   @override
   Widget build(BuildContext context) {
@@ -626,9 +659,9 @@ class _AnalysisProgress extends StatelessWidget {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Text(
-                  stages[stage.clamp(0, stages.length - 1)],
-                  style: const TextStyle(fontWeight: FontWeight.w800),
+                const Text(
+                  'Counting and measuring shrimp…',
+                  style: TextStyle(fontWeight: FontWeight.w800),
                 ),
                 const SizedBox(height: 4),
                 Text(

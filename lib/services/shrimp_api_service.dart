@@ -72,6 +72,11 @@ class ShrimpApiService {
       return ShrimpServiceStatus.fromJson(payload);
     } on ShrimpApiException {
       rethrow;
+    } on http.ClientException {
+      throw const ShrimpApiException(
+        'Backend offline. Reconnect USB and run the phone launcher.',
+        code: 'server_unavailable',
+      );
     } on SocketException {
       throw const ShrimpApiException(
         'Cannot reach the AquaScan backend.',
@@ -133,10 +138,15 @@ class ShrimpApiService {
     final http.StreamedResponse streamed;
     try {
       streamed = await request.send().timeout(const Duration(minutes: 4));
+    } on http.ClientException {
+      throw const ShrimpApiException(
+        'Backend connection interrupted. Reconnect USB and run the phone launcher.',
+        code: 'server_unavailable',
+      );
     } on SocketException {
       throw ShrimpApiException(
         'Cannot reach the AquaScan backend at $baseUrl. '
-        'Start the server and confirm this device is on the same network.',
+        'Reconnect USB and run the phone launcher.',
         code: 'server_unavailable',
       );
     } on TimeoutException {
@@ -181,7 +191,9 @@ class ShrimpApiService {
       payload['images'] as Map<String, dynamic>,
     );
     for (final key in images.keys.toList()) {
-      images[key] = resolveArtifactUrl(images[key].toString());
+      if (images[key] is String) {
+        images[key] = resolveArtifactUrl(images[key] as String);
+      }
     }
     payload['images'] = images;
 
