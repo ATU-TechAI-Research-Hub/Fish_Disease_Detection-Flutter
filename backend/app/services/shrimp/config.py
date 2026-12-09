@@ -56,12 +56,43 @@ class ShrimpConfig:
     artifact_ttl_seconds: int = 60 * 60
     max_concurrent_analyses: int = 1
     blur_variance_threshold: float = 45.0
+    gate_mode: str = "adaptive"
+    agreement_low: float = 0.70
+    agreement_high: float = 0.92
+    soft_alpha: float = 0.60
+    normalize_phone_photos: bool = False
+
+    def __post_init__(self) -> None:
+        if self.gate_mode not in {"adaptive", "hard", "soft", "full"}:
+            raise ValueError("Shrimp gate must be adaptive, hard, soft or full.")
+        if not 0 <= self.agreement_low < self.agreement_high <= 1:
+            raise ValueError("Expected 0 <= agreement_low < agreement_high <= 1.")
+        if not 0 < self.soft_alpha < 1 or not 0 < self.yolo_confidence_threshold <= 1:
+            raise ValueError("Invalid shrimp confidence or soft gate attenuation.")
 
     @classmethod
     def from_env(cls, project_root: Path) -> "ShrimpConfig":
         default_weights = project_root / "backend" / "app" / "ml" / "shrimp" / "best.pt"
         configured_weights = os.getenv("AQUASCAN_SHRIMP_YOLO_WEIGHTS", "").strip()
+        confidence = 0.5
+        # Use only the known single-class runs, never the generic COCO initializers.
+        if not configured_weights and not default_weights.is_file():
+            for variant in ("x", "s"):
+                candidate = (
+                    project_root / "backend/train/shrimp/runs"
+                    / f"yolo11{variant}-seg-shrimp-public-v2/weights/best.pt"
+                )
+                if candidate.is_file():
+                    default_weights = candidate
+                    # Pilot minimum count MAE on the local Roboflow v2 validation split.
+                    confidence = {"x": 0.101, "s": 0.164}[variant]
+                    break
         return cls(
+            gate_mode=os.getenv("AQUASCAN_SHRIMP_GATE", "adaptive").strip().lower(),
+            agreement_low=_env_float("AQUASCAN_SHRIMP_DICE_LOW", 0.70),
+            agreement_high=_env_float("AQUASCAN_SHRIMP_DICE_HIGH", 0.92),
+            soft_alpha=_env_float("AQUASCAN_SHRIMP_SOFT_ALPHA", 0.60),
+            normalize_phone_photos=_env_bool("AQUASCAN_SHRIMP_NORMALIZE_PHONE", False),
             yolo_weights=(
                 Path(configured_weights).expanduser()
                 if configured_weights
@@ -78,7 +109,7 @@ class ShrimpConfig:
                 "AQUASCAN_SAM3_LOCAL_FILES_ONLY", False
             ),
             yolo_confidence_threshold=_env_float(
-                "AQUASCAN_SHRIMP_CONFIDENCE_THRESHOLD", 0.5
+                "AQUASCAN_SHRIMP_CONFIDENCE_THRESHOLD", confidence
             ),
             yolo_iou_threshold=_env_float("AQUASCAN_SHRIMP_IOU_THRESHOLD", 0.7),
             yolo_mask_threshold=_env_float(

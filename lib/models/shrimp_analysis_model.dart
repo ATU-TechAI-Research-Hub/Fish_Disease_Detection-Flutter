@@ -67,15 +67,15 @@ class ShrimpResultImages {
   });
 
   final String originalUrl;
-  final String waterMaskUrl;
-  final String waterGatedUrl;
+  final String? waterMaskUrl;
+  final String? waterGatedUrl;
   final String annotatedUrl;
 
   factory ShrimpResultImages.fromJson(Map<String, dynamic> json) {
     return ShrimpResultImages(
       originalUrl: json['original_url'] as String,
-      waterMaskUrl: json['water_mask_url'] as String,
-      waterGatedUrl: json['water_gated_url'] as String,
+      waterMaskUrl: json['water_mask_url'] as String?,
+      waterGatedUrl: json['water_gated_url'] as String?,
       annotatedUrl: json['annotated_url'] as String,
     );
   }
@@ -97,10 +97,20 @@ class ShrimpAnalysisModel {
     required this.images,
     required this.warnings,
     required this.methodologyNote,
+    this.route = 'unknown',
+    this.agreement,
+    this.imageWidth,
+    this.imageHeight,
+    this.confidenceThreshold,
   });
 
   final String analysisId;
-  final int totalShrimp;
+  final int? totalShrimp;
+  final String route;
+  final double? agreement;
+  final double? confidenceThreshold;
+  final int? imageWidth;
+  final int? imageHeight;
   final double? averageLengthPx;
   final double? minimumLengthPx;
   final double? maximumLengthPx;
@@ -115,9 +125,16 @@ class ShrimpAnalysisModel {
   final String methodologyNote;
 
   factory ShrimpAnalysisModel.fromJson(Map<String, dynamic> json) {
+    final gate = json['gate'] as Map<String, dynamic>?;
+    final abstained = gate?['route'] == 'abstain';
     return ShrimpAnalysisModel(
       analysisId: json['analysis_id'] as String,
-      totalShrimp: json['total_shrimp'] as int,
+      totalShrimp: abstained ? null : json['total_shrimp'] as int,
+      route: gate?['route'] as String? ?? 'unknown',
+      agreement: (gate?['agreement'] as num?)?.toDouble(),
+      confidenceThreshold: (json['confidence_threshold'] as num?)?.toDouble(),
+      imageWidth: json['image_width'] as int?,
+      imageHeight: json['image_height'] as int?,
       averageLengthPx: (json['average_length_px'] as num?)?.toDouble(),
       minimumLengthPx: (json['minimum_length_px'] as num?)?.toDouble(),
       maximumLengthPx: (json['maximum_length_px'] as num?)?.toDouble(),

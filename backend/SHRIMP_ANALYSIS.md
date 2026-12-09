@@ -1,15 +1,54 @@
 # Shrimp Counting & Analysis
 
-AquaScan's shrimp module is independent of fish disease classification:
+## Run on a wired Android phone
 
-`RGB image → SAM 3 ("water") → hard water gate → YOLO11x-seg → masks → count + ellipse lengths`
+With USB debugging authorized and the backend environment installed, run
+`run_phone.bat -Install` from the project root for the first install. After a
+reconnect, double-click `run_phone.bat`. The launcher reuses the server, restores
+ADB forwarding and opens AquaScan. No Cursor terminal or Wi-Fi address is needed.
+Use `run_phone.bat -Stop` to shut down the managed server.
 
-It does not use the fish classifier and never substitutes a generic COCO model
-for the required fine-tuned shrimp model.
+On the phone open **Home → Shrimp Counting & Analysis**, take a straight-down photo
+or choose one from the gallery, then tap **Analyze Shrimp**. Check the colored
+masks against the original. A count of zero means no masks were detected. A
+manual review result withholds the count. The app keeps the original resolution
+for measurements. Use a reference measured in the original photo for millimeters.
 
-## Required models
+The launcher uses `backend/.venv`, host loopback port 8012, phone port 8000,
+ONNX fish classification and local YOLO preloading. When the verified local
+TorchVision MobileNetV3 Large V2 cache is present it is used for the fish presence
+check, avoiding the failing TensorFlow DLL on this laptop. The disease classifier
+remains the existing ONNX model. Logs go to `backend/outputs/usb-8012*.log`.
+Check `http://127.0.0.1:8012/health` and `http://127.0.0.1:8012/api/shrimp/status`.
+The standalone backend examples below use port 8000.
 
-### 1. SAM 3
+## Counting policy
+
+The single-class YOLO11 checkpoint counts individual masks. In the default
+`adaptive` mode, missing SAM access or an unusable mask triggers a flagged
+full-image estimate. If a credible bowl rim is found and most candidate mask
+centers fall outside, the count is withheld. An unverified rim cannot support
+this check. Review the overlay for reflections, debris, and duplicate or merged
+detections. The model was trained for white bowls of juvenile shrimp.
+
+For warm, dim, high-resolution fallback photos the USB launcher enables a pilot
+lighting adjustment and excludes mask centroids outside a detected bowl rim.
+The majority-outside abstention check runs first. The response records
+`gate.raw_candidates`, `gate.excluded_outside`, and `gate.lighting_adjusted`.
+Rim detection can miss or truncate the bowl. Disable the pilot with
+`AQUASCAN_SHRIMP_NORMALIZE_PHONE=0` before starting a matched research run.
+
+With SAM 3 available, the primary water mask is checked against a second prompt,
+horizontal flip and vertical flip. Failed alternate views contribute zero Dice.
+The report includes agreement, confidence, coverage, component count, holes,
+circularity and bowl overlap when a rim is found. Strong agreement and strict
+shape checks permit the hard gate. Plausible masks use the soft gate. These
+cutoffs are pilot choices. No real SAM 3 benchmark or calibrated count interval
+is available on this installation.
+
+## Models
+
+### 1. Optional SAM 3 water masks
 
 The default is the paper's `facebook/sam3` checkpoint through Hugging Face
 Transformers (`Sam3Model` and `Sam3Processor`).
@@ -26,8 +65,8 @@ Transformers (`Sam3Model` and `Sam3Processor`).
    `backend/requirements.txt`.
 
 The checkpoint is gated because accepting it shares the account information
-listed by Meta. AquaScan cannot accept those terms for you. The status endpoint
-reports `authentication_required` until the backend has a Hugging Face token.
+listed by Meta. AquaScan cannot accept those terms for you. The SAM component reports `authentication_required` without a token.
+Adaptive counting can still run locally.
 The official checkpoint is approximately 3.44 GB. On CUDA AquaScan loads it in
 FP16 to reduce VRAM use; CPU loading remains FP32 and is substantially slower.
 
@@ -56,7 +95,10 @@ Or set an external path:
 $env:AQUASCAN_SHRIMP_YOLO_WEIGHTS = "D:\models\shrimp-yolo11x-seg-best.pt"
 ```
 
-The checkpoint is validated at load time. It must be an Ultralytics instance
+If neither path is provided, the service looks for the known local
+`backend/train/shrimp/runs/yolo11{x,s}-seg-shrimp-public-v2/weights/best.pt`
+runs in that order. A configured missing path fails explicitly. Only use trusted
+checkpoints. The checkpoint is validated at load time. It must be an Ultralytics instance
 segmentation model with exactly one class named `shrimp`. Generic
 `yolo11x-seg.pt`, detection-only weights, and fish classifier weights are not
 accepted as deployed shrimp inference weights.
@@ -99,7 +141,12 @@ process or pin one framework to CPU to avoid competing VRAM allocations.
 | `AQUASCAN_SAM3_MIN_WATER_AREA_RATIO` | `0.01` | Reject implausibly tiny merged masks |
 | `AQUASCAN_SAM3_LOCAL_FILES_ONLY` | `0` | Disable checkpoint downloads |
 | `AQUASCAN_SHRIMP_YOLO_WEIGHTS` | `app/ml/shrimp/best.pt` | Fine-tuned checkpoint |
-| `AQUASCAN_SHRIMP_CONFIDENCE_THRESHOLD` | `0.5` | Retained shrimp confidence |
+| `AQUASCAN_SHRIMP_CONFIDENCE_THRESHOLD` | `0.5` for custom weights | Local discovered public v2 runs use 0.101 (x) or 0.164 (s) |
+| `AQUASCAN_SHRIMP_GATE` | `adaptive` | `full`, `hard`, `soft`, `adaptive`. Hard and soft require SAM |
+| `AQUASCAN_SHRIMP_DICE_LOW` / `AQUASCAN_SHRIMP_DICE_HIGH` | 0.70 / 0.92 | Adaptive agreement cutoffs |
+| `AQUASCAN_SHRIMP_SOFT_ALPHA` | 0.60 | Outside brightness is multiplied by 1 − alpha |
+| `AQUASCAN_SHRIMP_NORMALIZE_PHONE` | Off, on for USB | Pilot adjustment for dim, warm full-frame fallback photos with short side ≥1280 px. Disable for matched gate experiments |
+| `AQUASCAN_SHRIMP_PRELOAD` | Off, on for USB | Load the local checkpoint in the background |
 | `AQUASCAN_SHRIMP_IOU_THRESHOLD` | `0.7` | YOLO NMS IoU |
 | `AQUASCAN_SHRIMP_MASK_THRESHOLD` | `0.5` | YOLO mask binarization |
 | `AQUASCAN_SHRIMP_IMAGE_SIZE` | `640` | Stretched square inference size |
@@ -108,10 +155,8 @@ process or pin one framework to CPU to avoid competing VRAM allocations.
 | `AQUASCAN_SHRIMP_MAX_CONCURRENT` | `1` | Concurrent GPU analyses |
 | `AQUASCAN_SHRIMP_ARTIFACT_TTL_SECONDS` | `3600` | Temporary image lifetime |
 
-The paper states that thresholds were chosen on validation and then frozen, but
-does not publish their numeric values. The defaults above are application
-defaults and must be tuned on the validation split before reporting research
-performance.
+The research protocol calls for tuning on separate validation sessions. The
+local threshold comparison below used the available image split only.
 
 ## API
 
@@ -142,6 +187,10 @@ Example response shape:
   "success": true,
   "analysis_id": "process-unique-id",
   "total_shrimp": 12,
+  "gate": {"mode": "adaptive", "route": "hard", "reason": "Pixels outside the water were removed."},
+  "image_width": 3024,
+  "image_height": 4032,
+  "confidence_threshold": 0.101,
   "average_length_px": 41.5,
   "minimum_length_px": 34.2,
   "maximum_length_px": 49.8,
@@ -176,11 +225,46 @@ The image fields are temporary URLs rather than base64 data. Artifacts are
 deleted at process shutdown and expire after the configured TTL.
 
 Important error codes include `invalid_image`, `water_isolation_failed`,
-`model_unavailable`, `image_too_large`, and `inference_timeout`. No-water is a
-terminal failure; YOLO is not run on the full image. A valid analysis with no
-shrimp returns `total_shrimp: 0` and an explanatory warning.
+`model_unavailable`, `image_too_large`, and `inference_timeout`. Strict gates stop if SAM fails.
+Full and fallback routes have null water image URLs. Abstention returns
+`total_shrimp: null`, no accepted detections and a candidate overlay for manual
+inspection. Preview images are capped at 2048 pixels on the long side. Per-mask
+PNGs are cropped. Box and length coordinates use the oriented upload.
 
-## Training the missing checkpoint
+## Local pilot and reproducible checks
+
+The local Roboflow v2 export has 622 training, 63 validation and 22 test images.
+An exploratory full-image sweep over confidence 0.050 to 0.300 by 0.001
+selected 0.101 for YOLO11x and 0.164 for YOLO11s. The sweep initially treated
+empty label files as zero. An audit identified 56 empty training labels, eight
+validation labels and one test label, including images with visible shrimp.
+Review these files before retraining or freezing a publication protocol.
+
+The YOLO11x pilot scored 20 of 21 test images with nonempty polygon labels,
+with one abstention. MAE was 40.0 shrimp, RMSE 50.94 and mean signed error
+−10.5. One additional test image had an empty label file and was excluded.
+These are image-level estimates with a flagged full-image fallback. They
+do not demonstrate the proposed SAM gate improvement or cross-session accuracy.
+The 640 × 640 test images do not exercise phone lighting adjustment.
+
+Run from `backend` with the USB server running. The JSON records the checkpoint
+hash, split, per-image counts, route, missing labels and coverage.
+
+```powershell
+.venv\Scripts\python.exe -m train.shrimp.evaluate_counts --split test --output outputs/shrimp-test.json
+```
+
+## Roboflow and training
+
+The existing local export and checkpoint need no cloud credentials for inference.
+To retrieve a fresh authorized dataset, use an isolated export environment with
+the optional `roboflow` SDK and PyYAML, set `ROBOFLOW_API_KEY` in that shell,
+and run this from `backend`. The destination must be new. No phone photos or
+model weights are uploaded.
+
+```powershell
+python -m train.shrimp.download_roboflow --output data/shrimp_official_v2
+```
 
 The paper's public CC BY 4.0 Roboflow project is:
 
@@ -258,7 +342,8 @@ masks and boxes are mapped back to original image coordinates before
 measurement and visualization. Count equals the number of retained instance
 masks, not the number of raw boxes.
 
-For each mask AquaScan extracts external contours, keeps the largest contour,
+Masks with fewer than 20 detector pixels still count but receive no length.
+For each remaining mask AquaScan extracts external contours, keeps the largest contour,
 requires at least five points, fits `cv2.fitEllipse`, and reports the larger
 ellipse axis. This is an approximate geometric proxy. Merged masks, curved
 bodies, and partial occlusion can make it too long.
@@ -273,8 +358,8 @@ cd backend
 
 Unit/API tests use deterministic fake SAM and YOLO services; they verify image
 decoding, mask OR/gating, ellipse length, calibration, mask-based counting,
-artifact serving, and the no-fallback rule. Real-model integration requires
-accepted SAM 3 access and the trained shrimp checkpoint.
+artifact serving, strict gates, flagged fallback, and abstention. Testing real
+water masks requires SAM 3 access. The local detector works independently.
 
 ## Scope and limitations
 

@@ -33,11 +33,14 @@ from app.services.shrimp.measurement_service import (  # noqa: E402
 )
 from app.services.shrimp.router import set_shrimp_runtime_for_tests  # noqa: E402
 from app.services.shrimp.sam3_service import WaterSegmentation  # noqa: E402
-from app.services.shrimp.shrimp_analyzer import ShrimpAnalyzer  # noqa: E402
+from app.services.shrimp.shrimp_analyzer import ShrimpAnalyzer, needs_lighting_adjustment  # noqa: E402
 from app.services.shrimp.yolo_service import (  # noqa: E402
     YoloShrimpInstance,
     YoloShrimpService,
+    native_mask_crop,
 )
+from app.services.shrimp import water_gate  # noqa: E402
+from train.shrimp.evaluate_counts import summarize  # noqa: E402
 
 
 def _image_bytes(size: tuple[int, int] = (120, 80)) -> bytes:
@@ -104,10 +107,12 @@ def _analyzer(
     *,
     sam: object | None = None,
     yolo: object | None = None,
+    mode: str = "hard",
 ) -> ShrimpAnalyzer:
     config = ShrimpConfig(
         yolo_weights=Path("missing-test-checkpoint.pt"),
         blur_variance_threshold=0.0,
+        gate_mode=mode,
     )
     return ShrimpAnalyzer(
         config=config,
@@ -174,13 +179,134 @@ def test_analyzer_counts_masks_and_writes_all_visualizations():
         analyzer.artifacts.close()
 
 
-def test_water_failure_never_calls_yolo():
+def test_strict_hard_gate_failure_never_calls_yolo():
     yolo = FakeYolo()
     analyzer = _analyzer(sam=FailingSam(), yolo=yolo)
     try:
         with pytest.raises(WaterIsolationError):
             analyzer.analyze(_image_bytes())
         assert yolo.called is False
+    finally:
+        analyzer.artifacts.close()
+
+
+def test_adaptive_fallback_keeps_count_and_omits_nonexistent_water_artifacts():
+    analyzer = _analyzer(sam=FailingSam(), mode="adaptive")
+    try:
+        result = analyzer.analyze(_image_bytes())
+        assert result.gate.route == "fallback"
+        assert result.total_shrimp == 1
+        assert result.images.water_mask_url is None and result.images.water_gated_url is None
+        assert result.warnings
+    finally:
+        analyzer.artifacts.close()
+
+
+def test_fallback_outside_bowl_abstains_instead_of_returning_zero(monkeypatch):
+    monkeypatch.setattr(water_gate, "find_bowl", lambda rgb: np.zeros(rgb.shape[:2], np.uint8))
+    analyzer = _analyzer(sam=FailingSam(), mode="adaptive")
+    try:
+        result = analyzer.analyze(_image_bytes())
+        assert result.gate.route == "abstain"
+        assert result.gate.outside_fraction == 1
+        assert result.total_shrimp is None
+        assert not result.detections and result.average_length_px is None
+    finally:
+        analyzer.artifacts.close()
+
+
+def test_adaptive_views_and_soft_attenuation(monkeypatch):
+    rgb = np.full((180, 200, 3), 200, np.uint8)
+    mask = np.zeros(rgb.shape[:2], np.uint8)
+    cv2.circle(mask, (87, 76), 58, 1, -1)
+    monkeypatch.setattr(water_gate, "find_bowl", lambda rgb: mask)
+    cfg = ShrimpConfig(yolo_weights=Path("test.pt"))
+
+    class Views(FakeSam):
+        def __init__(self, alternate):
+            self.views = iter([mask, alternate, cv2.flip(mask, 1), cv2.flip(mask, 0)])
+
+        def segment_water(self, rgb, *, prompt=None):
+            return WaterSegmentation(next(self.views), [0.98])
+
+    hard = water_gate.choose_gate(rgb, Views(mask), cfg)
+    assert hard.report.route == "hard" and hard.report.agreement == 1
+    assert hard.image[0, 0, 0] == 0 and hard.image[76, 87, 0] == 200
+    soft = water_gate.choose_gate(rgb, Views(np.roll(mask, 40, axis=1)), cfg)
+    assert soft.report.route == "soft"
+    assert soft.image[0, 0, 0] == 80 and soft.image[76, 87, 0] == 200
+    assert water_gate.dice_agreement([mask, mask * 0, mask * 0]) == 0
+
+
+def test_native_crop_matches_inverse_resize_for_non_square_input():
+    mask = np.zeros((64, 64), np.uint8)
+    cv2.ellipse(mask, (25, 38), (10, 4), 35, 0, 360, 1, -1)
+    crop, (x, y) = native_mask_crop(mask, 341, 197)
+    restored = np.zeros((197, 341), np.uint8)
+    restored[y:y+crop.shape[0], x:x+crop.shape[1]] = crop
+    np.testing.assert_array_equal(restored, cv2.resize(mask, (341, 197), interpolation=cv2.INTER_NEAREST))
+    assert crop.size < restored.size / 10
+
+
+def test_checkpoint_precedence_and_threshold(monkeypatch, tmp_path):
+    monkeypatch.delenv("AQUASCAN_SHRIMP_YOLO_WEIGHTS", raising=False)
+    monkeypatch.delenv("AQUASCAN_SHRIMP_CONFIDENCE_THRESHOLD", raising=False)
+    weights = tmp_path / "backend/train/shrimp/runs/yolo11x-seg-shrimp-public-v2/weights/best.pt"
+    weights.parent.mkdir(parents=True)
+    weights.touch()
+    config = ShrimpConfig.from_env(tmp_path)
+    assert config.yolo_weights == weights and config.yolo_confidence_threshold == 0.101
+    override = tmp_path / "my-own.pt"
+    monkeypatch.setenv("AQUASCAN_SHRIMP_YOLO_WEIGHTS", str(override))
+    assert ShrimpConfig.from_env(tmp_path).yolo_weights == override
+
+
+def test_evaluation_distinguishes_missing_labels_abstention_and_zero_count():
+    summary = summarize([{"polygons": 0, "count": 21}, {"polygons": 3, "count": None},
+                         {"polygons": 4, "count": 0}])
+    assert summary["empty_labels_for_review"] == 1
+    assert summary["coverage_on_labeled"] == 0.5 and summary["mae"] == 4
+
+
+def test_lighting_adjustment_is_restricted_to_dim_warm_phone_photos():
+    photo = np.full((1280, 1600, 3), (123, 110, 98), dtype=np.uint8)
+    assert needs_lighting_adjustment(photo)
+    assert not needs_lighting_adjustment(photo[:640, :640])
+    assert not needs_lighting_adjustment(photo[:, :, ::-1])
+
+
+def test_phone_filter_accounts_for_raw_candidates_and_native_crop_offsets():
+    disk = np.zeros((100, 100), np.uint8)
+    cv2.circle(disk, (50, 50), 35, 1, -1)
+    rgb = np.zeros((100, 100, 3), np.uint8)
+    decision = water_gate.GateDecision(
+        rgb, None, disk, [],
+        water_gate.GateReport(mode="adaptive", route="fallback", reason="review",
+                              lighting_adjusted=True, bowl_found=True),
+    )
+    candidates = [
+        YoloShrimpInstance(0.4, (x, y, x + 4, y + 4), np.ones((4, 4), bool), (x, y))
+        for x, y in [(3, 3), (40, 45), (50, 60)]
+    ]
+    kept = water_gate.review_fallback(decision, candidates)
+    assert [item.origin for item in kept] == [(40, 45), (50, 60)]
+    assert decision.report.raw_candidates == 3
+    assert decision.report.excluded_outside == 1
+
+
+def test_unavailable_sam_allows_adaptive_analysis_without_a_download():
+    class OfflineSam(FakeSam):
+        def status(self):
+            return {**super().status(), "state": "authentication_required", "ready": False}
+
+        def segment_water(self, rgb):
+            pytest.fail("Do not download SAM or send data while offline.")
+
+    analyzer = _analyzer(sam=OfflineSam(), mode="adaptive")
+    try:
+        assert analyzer.status().ready
+        assert not analyzer.status().sam3.ready
+        assert analyzer.analyze(_image_bytes()).gate.route == "fallback"
     finally:
         analyzer.artifacts.close()
 

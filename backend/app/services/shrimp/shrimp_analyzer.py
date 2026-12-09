@@ -7,6 +7,7 @@ import time
 from dataclasses import dataclass
 from typing import Optional
 
+import cv2
 import numpy as np
 
 from .artifact_store import ShrimpArtifactStore
@@ -14,13 +15,12 @@ from .config import ShrimpConfig
 from .errors import ShrimpModelUnavailableError
 from .image_processing import (
     annotate_instances,
-    apply_water_gate,
     blur_variance,
     decode_image,
     encode_png,
     render_water_mask,
 )
-from .measurement_service import Ellipse, calibration_scale, estimate_length
+from .measurement_service import Ellipse, Measurement, calibration_scale, estimate_length
 from .sam3_service import Sam3WaterService
 from .schemas import (
     BoundingBox,
@@ -31,6 +31,7 @@ from .schemas import (
     ShrimpModelStatus,
 )
 from .yolo_service import YoloShrimpService
+from .water_gate import choose_gate, review_fallback
 
 logger = logging.getLogger(__name__)
 
@@ -41,14 +42,32 @@ class AnalyzedInstance:
     confidence: float
     bounding_box: tuple[float, float, float, float]
     mask: np.ndarray
+    origin: tuple[int, int]
     length_px: Optional[float]
     length_mm: Optional[float]
     ellipse: Optional[Ellipse]
     measurement_note: Optional[str]
 
 
+def _preview(image: np.ndarray) -> bytes:
+    factor = min(1.0, 2048 / max(image.shape[:2]))
+    if factor < 1:
+        image = cv2.resize(image, None, fx=factor, fy=factor, interpolation=cv2.INTER_AREA)
+    return encode_png(image)
+
+
+def needs_lighting_adjustment(rgb: np.ndarray) -> bool:
+    """Restrict the phone pilot to warm, underlit, high-resolution white bowls."""
+    h, w = rgb.shape[:2]
+    if min(h, w) < 1280:
+        return False
+    sample = rgb[h // 4:3 * h // 4:16, w // 4:3 * w // 4:16]
+    red, green, blue = np.percentile(sample, 75, axis=(0, 1))
+    return bool(65 <= green < 190 and 10 <= red - blue <= 50 and red >= green >= blue)
+
+
 class ShrimpAnalyzer:
-    """Runs SAM 3 first and YOLO11 only on the hard-gated RGB image."""
+    """Run one shrimp detector with a configurable, explicitly reported gate."""
 
     def __init__(
         self,
@@ -65,24 +84,19 @@ class ShrimpAnalyzer:
     def status(self) -> ShrimpModelStatus:
         sam_status = ComponentStatus.model_validate(self.sam.status())
         yolo_status = ComponentStatus.model_validate(self.yolo.status())
-        ready = sam_status.ready and yolo_status.ready
+        requires_sam = self.config.gate_mode in {"hard", "soft"}
+        ready = yolo_status.ready and (sam_status.ready or not requires_sam)
         message = None
-        if not sam_status.ready and sam_status.state == "authentication_required":
-            message = (
-                "Accept access to facebook/sam3 on Hugging Face, then run "
-                "`hf auth login` on the backend machine."
-            )
-        elif not sam_status.ready:
-            message = sam_status.error or "SAM 3 model setup is required."
-        elif not yolo_status.ready and yolo_status.state == "missing_weights":
-            message = (
-                "Add the fine-tuned single-class shrimp YOLO11 segmentation "
-                "checkpoint before running analysis."
-            )
-        elif sam_status.state == "not_loaded":
-            message = "SAM 3 is configured and will load on the first analysis."
+        if not yolo_status.ready:
+            message = yolo_status.error or "Install the trained shrimp segmentation checkpoint."
+        elif requires_sam and not sam_status.ready:
+            message = "This gate requires SAM 3. Configure access or use adaptive mode."
+        elif self.config.gate_mode == "full" or not sam_status.ready:
+            message = "Local YOLO11 will count the full photo. Check the bowl rim for false detections."
         return ShrimpModelStatus(
             ready=ready,
+            gate_mode=self.config.gate_mode,
+            confidence_threshold=self.config.yolo_confidence_threshold,
             sam3=sam_status,
             yolo11=yolo_status,
             prompt=self.config.sam_prompt,
@@ -118,18 +132,27 @@ class ShrimpAnalyzer:
                 str(yolo_status.get("error") or self.status().message)
             )
 
-        # Stage 1: text-prompted water isolation. Failure is terminal by design;
-        # the research method explicitly forbids a silent full-frame fallback.
-        logger.info("Shrimp analysis: isolating water with SAM 3")
-        water = self.sam.segment_water(rgb)
-        gated_rgb = apply_water_gate(rgb, water.mask)
-
-        # Stage 2: every returned item is an individual segmentation mask.
-        logger.info("Shrimp analysis: running YOLO11 on the water-gated image")
-        raw_instances = self.yolo.predict(gated_rgb)
+        gate = choose_gate(rgb, self.sam, self.config)
+        if (self.config.normalize_phone_photos and gate.report.route == "fallback"
+                and needs_lighting_adjustment(rgb)):
+            gate.report.lighting_adjusted = True
+            warnings.append("Lighting adjusted for a dim, warm photo. Inspect small marks and glare.")
+            raw_instances = self.yolo.predict(gate.image, normalize_lighting=True)
+        else:
+            raw_instances = self.yolo.predict(gate.image)
+        raw_instances = review_fallback(gate, raw_instances)
+        abstained = gate.report.route == "abstain"
+        if gate.report.route in {"abstain", "fallback"}:
+            warnings.append(gate.report.reason)
+        if gate.report.raw_candidates >= self.config.yolo_max_detections:
+            warnings.append("The detection limit was reached. Split the sample into smaller bowls.")
         analyzed: list[AnalyzedInstance] = []
         for instance_id, instance in enumerate(raw_instances, start=1):
-            measurement = estimate_length(instance.mask)
+            measurement = (
+                Measurement(None, None, "Under 20 mask pixels at detector resolution.")
+                if instance.detector_area is not None and instance.detector_area < 20
+                else estimate_length(instance.mask)
+            )
             length_px = measurement.length_px
             length_mm = (
                 float(length_px * scale)
@@ -142,6 +165,7 @@ class ShrimpAnalyzer:
                     confidence=float(instance.confidence),
                     bounding_box=instance.bounding_box,
                     mask=instance.mask,
+                    origin=instance.origin,
                     length_px=length_px,
                     length_mm=length_mm,
                     ellipse=measurement.ellipse,
@@ -157,11 +181,15 @@ class ShrimpAnalyzer:
 
         annotated = annotate_instances(rgb, analyzed)
         artifacts_payload: dict[str, bytes] = {
-            "original": encode_png(rgb),
-            "water_mask": encode_png(render_water_mask(water.mask)),
-            "water_gated": encode_png(gated_rgb),
-            "annotated": encode_png(annotated),
+            "original": _preview(rgb),
+            "annotated": _preview(annotated),
         }
+        if gate.mask is not None:
+            artifacts_payload["water_mask"] = _preview(render_water_mask(gate.mask))
+            artifacts_payload["water_gated"] = _preview(gate.image)
+        if abstained:
+            # Keep candidates on the inspection overlay only, never as accepted measurements.
+            analyzed = []
         for instance in analyzed:
             artifacts_payload[f"mask_{instance.id:03d}"] = encode_png(
                 instance.mask.astype(np.uint8) * 255
@@ -208,7 +236,11 @@ class ShrimpAnalyzer:
         )
         return ShrimpAnalysisResponse(
             analysis_id=analysis_id,
-            total_shrimp=len(analyzed),
+            total_shrimp=None if abstained else len(analyzed),
+            gate=gate.report,
+            image_width=decoded.width,
+            image_height=decoded.height,
+            confidence_threshold=self.config.yolo_confidence_threshold,
             average_length_px=round(float(np.mean(lengths)), 2) if lengths else None,
             minimum_length_px=round(float(np.min(lengths)), 2) if lengths else None,
             maximum_length_px=round(float(np.max(lengths)), 2) if lengths else None,
@@ -217,13 +249,13 @@ class ShrimpAnalyzer:
             ),
             processing_time=round(elapsed, 3),
             calibration_available=scale is not None,
-            scale_mm_per_px=round(scale, 6) if scale is not None else None,
-            sam_water_scores=water.scores,
+            scale_mm_per_px=scale,
+            sam_water_scores=gate.scores,
             detections=detections,
             images=ShrimpImages(
                 original_url=urls["original"],
-                water_mask_url=urls["water_mask"],
-                water_gated_url=urls["water_gated"],
+                water_mask_url=urls.get("water_mask"),
+                water_gated_url=urls.get("water_gated"),
                 annotated_url=urls["annotated"],
             ),
             warnings=warnings,

@@ -139,7 +139,7 @@ class Sam3WaterService:
             value = value.numpy()
         return np.asarray(value)
 
-    def segment_water(self, rgb: np.ndarray) -> WaterSegmentation:
+    def segment_water(self, rgb: np.ndarray, *, prompt: str | None = None) -> WaterSegmentation:
         self._ensure_loaded()
         assert self._torch is not None
 
@@ -148,7 +148,7 @@ class Sam3WaterService:
             try:
                 inputs = self._processor(
                     images=image,
-                    text=self._config.sam_prompt,
+                    text=prompt or self._config.sam_prompt,
                     return_tensors="pt",
                 )
                 original_sizes = inputs.get("original_sizes").tolist()

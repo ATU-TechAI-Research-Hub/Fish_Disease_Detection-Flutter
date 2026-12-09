@@ -30,7 +30,8 @@ class ImageQualityReport {
 /// The CNN was trained on 150×150 crops, so anything below ~200 px on the
 /// short side loses disease texture detail after server-side resizing.
 /// These are soft warnings — the user can still submit the photo.
-Future<ImageQualityReport> checkImageQuality(String path) async {
+Future<ImageQualityReport> checkImageQuality(String path,
+    {bool shrimp = false}) async {
   final file = File(path);
   final bytes = await file.readAsBytes();
   final warnings = <String>[];
@@ -38,12 +39,15 @@ Future<ImageQualityReport> checkImageQuality(String path) async {
   int width = 0;
   int height = 0;
   try {
-    final codec = await ui.instantiateImageCodec(bytes);
-    final frame = await codec.getNextFrame();
-    width = frame.image.width;
-    height = frame.image.height;
-    frame.image.dispose();
-    codec.dispose();
+    final buffer = await ui.ImmutableBuffer.fromUint8List(bytes);
+    try {
+      final descriptor = await ui.ImageDescriptor.encoded(buffer);
+      width = descriptor.width;
+      height = descriptor.height;
+      descriptor.dispose();
+    } finally {
+      buffer.dispose();
+    }
   } catch (_) {
     warnings.add('The image could not be decoded — it may be corrupt.');
     return ImageQualityReport(
@@ -55,9 +59,9 @@ Future<ImageQualityReport> checkImageQuality(String path) async {
   }
 
   final shortSide = width < height ? width : height;
-  if (shortSide < 200) {
+  if (shortSide < (shrimp ? 480 : 200)) {
     warnings.add(
-      'Low resolution (${width}x$height). Disease details may be lost — '
+      'Low resolution (${width}x$height). Fine details may be lost — '
       'try a closer or higher-quality photo.',
     );
   }
@@ -65,7 +69,7 @@ Future<ImageQualityReport> checkImageQuality(String path) async {
   final longSide = width > height ? width : height;
   if (shortSide > 0 && longSide / shortSide > 3) {
     warnings.add(
-      'Unusual aspect ratio — the fish may be cropped or distorted '
+      'Unusual aspect ratio — the subject may be cropped or distorted '
       'during analysis.',
     );
   }

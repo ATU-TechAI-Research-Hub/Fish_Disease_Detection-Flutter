@@ -21,6 +21,22 @@ class YoloShrimpInstance:
     confidence: float
     bounding_box: tuple[float, float, float, float]
     mask: np.ndarray
+    origin: tuple[int, int] = (0, 0)
+    detector_area: int | None = None
+
+
+def native_mask_crop(
+    mask: np.ndarray, width: int, height: int
+) -> tuple[np.ndarray, tuple[int, int]]:
+    """Inverse nearest-neighbor resize without allocating a full frame per shrimp."""
+    x, y, w, h = cv2.boundingRect(mask.astype(np.uint8))
+    mh, mw = mask.shape
+    left, top = (x * width + mw - 1) // mw, (y * height + mh - 1) // mh
+    right = ((x + w) * width + mw - 1) // mw
+    bottom = ((y + h) * height + mh - 1) // mh
+    xs = np.arange(left, right) * mw // width
+    ys = np.arange(top, bottom) * mh // height
+    return mask[np.ix_(ys, xs)], (left, top)
 
 
 class YoloShrimpService:
@@ -51,6 +67,13 @@ class YoloShrimpService:
             "device": self._device,
             "error": self._load_error,
         }
+
+    def warmup(self) -> None:
+        """Load and initialize the detector before the first phone upload."""
+        try:
+            self._ensure_loaded()
+        except ShrimpModelUnavailableError:
+            logger.warning("Shrimp model unavailable during startup", exc_info=True)
 
     def _ensure_loaded(self) -> None:
         if self._model is not None:
@@ -89,7 +112,9 @@ class YoloShrimpService:
                     self._config.yolo_weights,
                     self._device,
                 )
-                model = YOLO(str(self._config.yolo_weights), task="segment")
+                model = YOLO(str(self._config.yolo_weights))
+                if model.task != "segment":
+                    raise ValueError("Shrimp weights must provide instance masks.")
                 names_value = model.names
                 if isinstance(names_value, dict):
                     class_names = [str(names_value[key]) for key in sorted(names_value)]
@@ -126,7 +151,9 @@ class YoloShrimpService:
             value = value.numpy()
         return np.asarray(value)
 
-    def predict(self, gated_rgb: np.ndarray) -> list[YoloShrimpInstance]:
+    def predict(
+        self, gated_rgb: np.ndarray, *, normalize_lighting: bool = False
+    ) -> list[YoloShrimpInstance]:
         self._ensure_loaded()
 
         original_height, original_width = gated_rgb.shape[:2]
@@ -134,13 +161,21 @@ class YoloShrimpService:
         # The research export was trained with aspect-ratio-distorting stretch.
         # Supplying an already-square frame avoids Ultralytics letterboxing.
         stretched = cv2.resize(
-            gated_rgb, (size, size), interpolation=cv2.INTER_LINEAR
+            gated_rgb, (size, size), interpolation=cv2.INTER_AREA
         )
+        if normalize_lighting:
+            # Pilot adaptation for dim, warm phone captures of the white fixture.
+            # Keep contours and calibration in the unmodified photo coordinates.
+            gray = cv2.cvtColor(stretched, cv2.COLOR_RGB2GRAY).astype(np.float32)
+            center = gray[size // 4:3 * size // 4, size // 4:3 * size // 4]
+            value = np.clip((gray - np.percentile(center, 75)) * 1.7 + 218, 0, 255)
+            stretched = (value[..., None] * np.array([0.89, 0.98, 1.0])).astype(np.uint8)
 
         with self._inference_lock:
             try:
                 predictions = self._model.predict(
-                    source=stretched,
+                    # Ultralytics expects BGR for NumPy inputs.
+                    source=cv2.cvtColor(stretched, cv2.COLOR_RGB2BGR),
                     conf=self._config.yolo_confidence_threshold,
                     iou=self._config.yolo_iou_threshold,
                     imgsz=size,
@@ -178,11 +213,9 @@ class YoloShrimpService:
                 continue
 
             binary_square = np.squeeze(masks[index]) >= self._config.yolo_mask_threshold
-            binary_original = cv2.resize(
-                binary_square.astype(np.uint8),
-                (original_width, original_height),
-                interpolation=cv2.INTER_NEAREST,
-            ).astype(bool)
+            binary_original, origin = native_mask_crop(
+                binary_square, original_width, original_height
+            )
             if not binary_original.any():
                 continue
 
@@ -197,6 +230,8 @@ class YoloShrimpService:
                         min(float(original_height), y2 * scale_y),
                     ),
                     mask=binary_original,
+                    origin=origin,
+                    detector_area=int(np.count_nonzero(binary_square)),
                 )
             )
         return retained

@@ -14,6 +14,7 @@ The service is responsible for:
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import time
@@ -88,7 +89,7 @@ class PredictionService:
         self._enable_fish_gate = enable_fish_gate
         self._fish_gate_threshold = fish_gate_threshold
 
-        if enable_fish_gate:
+        if enable_fish_gate and h5_model_path is not None:
             # Warm the ImageNet gate model so the first /predict isn't slow.
             try:
                 warmup_fish_gate()
@@ -241,8 +242,10 @@ class PredictionService:
         # knows 7 fish classes, so non-fish inputs must be rejected here.
         if self._enable_fish_gate:
             t_gate = time.perf_counter()
-            detection = detect_fish(
-                image_bytes, threshold=self._fish_gate_threshold
+            # ONNX-only startup defers the optional presence gate until a
+            # fish scan. Keep shrimp requests and health checks responsive.
+            detection = await asyncio.to_thread(
+                detect_fish, image_bytes, threshold=self._fish_gate_threshold
             )
             gate_ms = (time.perf_counter() - t_gate) * 1000
             if detection.available and not detection.is_fish:

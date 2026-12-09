@@ -98,7 +98,8 @@ class ScanFlow {
   ///
   /// Fish diagnosis and shrimp analysis both use this shared permission and
   /// picker implementation, then route the selected path independently.
-  static Future<String?> captureImage(BuildContext context) async {
+  static Future<String?> captureImage(BuildContext context,
+      {bool keepOriginal = false}) async {
     if (!cameraSupported) {
       showInfo(
         context,
@@ -114,8 +115,8 @@ class ScanFlow {
 
       final XFile? photo = await _picker.pickImage(
         source: ImageSource.camera,
-        imageQuality: 90,
-        maxWidth: 1500,
+        imageQuality: keepOriginal ? null : 90,
+        maxWidth: keepOriginal ? null : 1500,
         preferredCameraDevice: CameraDevice.rear,
       );
       if (!context.mounted || photo == null) return null;
@@ -139,12 +140,13 @@ class ScanFlow {
   }
 
   /// Pick a gallery image for either fish or shrimp analysis.
-  static Future<String?> selectGalleryImage(BuildContext context) async {
+  static Future<String?> selectGalleryImage(BuildContext context,
+      {bool keepOriginal = false}) async {
     try {
       final XFile? image = await _picker.pickImage(
         source: ImageSource.gallery,
-        imageQuality: 90,
-        maxWidth: 1500,
+        imageQuality: keepOriginal ? null : 90,
+        maxWidth: keepOriginal ? null : 1500,
       );
       if (!context.mounted || image == null) return null;
       return image.path;

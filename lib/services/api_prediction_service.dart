@@ -2,7 +2,6 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
-import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 import 'package:http_parser/http_parser.dart';
 
@@ -10,25 +9,13 @@ import '../models/prediction_result_model.dart';
 
 /// HTTP client for the AquaScan FastAPI backend.
 ///
-/// Default base URL is resolved automatically:
-///   - Android emulator → `http://10.0.2.2:8000`
-///   - iOS simulator / desktop / web → `http://127.0.0.1:8000`
-///   - Physical device → set [lanIp] below to your computer's LAN IP.
-///
-/// For physical Android/iOS devices, set [lanIp] to your PC/Mac IPv4 address
-/// (run `ipconfig` on Windows or `ipconfig getifaddr en0` on macOS).
+/// Android uses the USB reverse tunnel. For LAN or an emulator without
+/// forwarding, pass an explicit AQUASCAN_BACKEND_URL at build time.
 class ApiPredictionService {
   ApiPredictionService({String? baseUrl})
       : baseUrl = baseUrl ?? defaultBaseUrl();
 
   final String baseUrl;
-
-  /// Optional LAN IP override. Leave blank for emulators / desktop / web.
-  /// Example: `'http://192.168.1.74:8000'`
-  ///
-  /// Set to this PC's Wi-Fi IPv4 so a physical phone on the same network can
-  /// reach the backend. Phone and PC must share the same Wi-Fi.
-  static const String lanIp = 'http://172.18.135.26:8000';
 
   /// Launch-time override, for example:
   /// `--dart-define=AQUASCAN_BACKEND_URL=http://127.0.0.1:8000`
@@ -42,9 +29,6 @@ class ApiPredictionService {
 
   static String defaultBaseUrl() {
     if (configuredBaseUrl.isNotEmpty) return configuredBaseUrl;
-    if (lanIp.isNotEmpty) return lanIp;
-    if (kIsWeb) return 'http://127.0.0.1:$defaultPort';
-    if (Platform.isAndroid) return 'http://10.0.2.2:$defaultPort';
     return 'http://127.0.0.1:$defaultPort';
   }
 

@@ -2,6 +2,32 @@ import 'package:aquaculture/models/shrimp_analysis_model.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  test('distinguishes manual review from a valid zero with no SAM images', () {
+    final response = <String, dynamic>{
+      'analysis_id': 'real-photo',
+      'gate': {'route': 'abstain'},
+      'total_shrimp': null,
+      'processing_time': 1.1,
+      'images': {
+        'original_url': '/photo.png',
+        'annotated_url': '/overlay.png',
+        'water_mask_url': null,
+        'water_gated_url': null,
+      },
+    };
+    final manual = ShrimpAnalysisModel.fromJson(response);
+    expect(manual.totalShrimp, isNull);
+    expect(manual.images.waterMaskUrl, isNull);
+    expect(manual.images.waterGatedUrl, isNull);
+    final empty = ShrimpAnalysisModel.fromJson({
+      ...response,
+      'total_shrimp': 0,
+      'gate': {'route': 'fallback'},
+    });
+    expect(empty.totalShrimp, 0);
+    expect(empty.route, 'fallback');
+  });
+
   test('parses real shrimp analysis values without defaults or fabrication',
       () {
     final result = ShrimpAnalysisModel.fromJson({
